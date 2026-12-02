@@ -16,6 +16,11 @@
 
 * [08/30/24] [DPPO](https://diffusion-ppo.github.io/) codebase and technical whitepaper are released.  -->
 
+## Research logbooks
+
+- [Agent logbook](docs/agent_logbook.md) records repository work and development milestones.
+- [Experiment logbook](docs/experiment_logbook.md) records studies logged at the user's request.
+
 ## Installation 
 
 1. Clone the repository
@@ -136,6 +141,10 @@ See [here](cfg/finetuning.md) for details of the experiments in the paper.
 * Furniture-Bench tasks can be visualized in GUI by specifying `env.specific.headless=False` and `env.n_envs=1` in fine-tuning configs.
 * D3IL environment can be visualized in GUI by `+env.render=True`, `env.n_envs=1`, and `train.render.num=1`. There is a basic script at `script/test_d3il_render.py`.
 * Videos of trials in Robomimic tasks can be recorded by specifying `env.save_video=True`, `train.render.freq=<iterations>`, and `train.render.num=<num_video>` in fine-tuning configs.
+
+## Dexterous policy pilots
+
+The [dexterous DPPO pilot](docs/dexterous-dppo.md) uses the pinned DeXtreme and SimToolReal simulators and supports joint or human Eigen hand coordinates.
 
 ## Usage - Evaluation
 Pre-trained or fine-tuned policies can be evaluated without running the fine-tuning script now. Some example configs are provided under `cfg/{gym/robomimic/furniture}/eval}` including ones below. Set `base_policy_path` to override the default checkpoint, and `ft_denoising_steps` needs to match fine-tuning config (otherwise assumes `ft_denoising_steps=0`, which means evaluating the pre-trained policy).
