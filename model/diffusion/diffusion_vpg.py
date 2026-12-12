@@ -144,23 +144,22 @@ class VPGDiffusion(DiffusionModel):
         index=None,
         use_base_policy=False,
         deterministic=False,
+        in_ft_suffix=None,
     ):
-        noise = self.actor(x, t, cond=cond)
-        if self.use_ddim:
-            ft_indices = torch.where(
-                index >= (self.ddim_steps - self.ft_denoising_steps)
-            )[0]
+        if use_base_policy or in_ft_suffix is False:
+            noise = self.actor(x, t, cond=cond)
+        elif in_ft_suffix is True:
+            noise = self.actor_ft(x, t, cond=cond)
         else:
-            ft_indices = torch.where(t < self.ft_denoising_steps)[0]
-
-        # Use base policy to query expert model, e.g. for imitation loss
-        actor = self.actor if use_base_policy else self.actor_ft
-
-        # overwrite noise for fine-tuning steps
-        if len(ft_indices) > 0:
-            cond_ft = {key: cond[key][ft_indices] for key in cond}
-            noise_ft = actor(x[ft_indices], t[ft_indices], cond=cond_ft)
-            noise[ft_indices] = noise_ft
+            # Direct callers may mix timesteps. Route each row only once.
+            mask = (index >= self.ddim_steps - self.ft_denoising_steps
+                    if self.use_ddim else t < self.ft_denoising_steps)
+            noise = torch.empty_like(x)
+            for actor, selected in ((self.actor, ~mask), (self.actor_ft, mask)):
+                rows = torch.where(selected)[0]
+                if len(rows):
+                    inputs = {key: value[rows] for key, value in cond.items()}
+                    noise[rows] = actor(x[rows], t[rows], cond=inputs)
 
         # Predict x_0
         if self.predict_epsilon:
@@ -231,6 +230,7 @@ class VPGDiffusion(DiffusionModel):
         deterministic=False,
         return_chain=True,
         use_base_policy=False,
+        logprob_horizon=None,
     ):
         """
         Forward pass for sampling actions.
@@ -241,6 +241,8 @@ class VPGDiffusion(DiffusionModel):
                 rgb: (B, To, C, H, W)
             deterministic: If true, then std=0 with DDIM, or with DDPM, use normal schedule (instead of clipping at a higher value)
             return_chain: whether to return the entire chain of denoised actions
+            logprob_horizon: optionally return (sample, suffix log probabilities)
+                for this many leading actions, using the likelihood std floor
             use_base_policy: whether to use the frozen pre-trained policy instead
         Return:
             Sample: namedtuple with fields:
@@ -260,11 +262,16 @@ class VPGDiffusion(DiffusionModel):
             t_all = self.ddim_t
         else:
             t_all = list(reversed(range(self.denoising_steps)))
-        chain = [] if return_chain else None
+        if logprob_horizon is not None:
+            if not 1 <= logprob_horizon <= self.horizon_steps or not self.ft_denoising_steps:
+                raise ValueError("Expected a valid action horizon and a nonempty suffix")
+            logprobs = []
+        chain = []
         if not self.use_ddim and self.ft_denoising_steps == self.denoising_steps:
             chain.append(x)
         if self.use_ddim and self.ft_denoising_steps == self.ddim_steps:
             chain.append(x)
+        suffix_start = len(t_all) - self.ft_denoising_steps
         for i, t in enumerate(t_all):
             t_b = make_timesteps(B, t, device)
             index_b = make_timesteps(B, i, device)
@@ -273,11 +280,16 @@ class VPGDiffusion(DiffusionModel):
                 t=t_b,
                 cond=cond,
                 index=index_b,
+                # Sampling uses one timestep for the entire batch. Likelihood
+                # calls below already select only the fine-tuned suffix.
                 use_base_policy=use_base_policy,
+                in_ft_suffix=i >= suffix_start,
                 deterministic=deterministic,
             )
             std = torch.exp(0.5 * logvar)
 
+            # Save the unclipped standard deviation before sampling overrides.
+            likelihood_std = std
             # Determine noise level
             if self.use_ddim:
                 if deterministic:
@@ -302,6 +314,10 @@ class VPGDiffusion(DiffusionModel):
                     x, -self.final_action_clip_value, self.final_action_clip_value
                 )
 
+            if logprob_horizon is not None and i >= suffix_start:
+                scale = likelihood_std.clamp_min(self.min_logprob_denoising_std)
+                dist = Normal(mean, scale, validate_args=False)
+                logprobs.append(dist.log_prob(x)[:, :logprob_horizon].contiguous())
             if return_chain:
                 if not self.use_ddim and t <= self.ft_denoising_steps:
                     chain.append(x)
@@ -312,7 +328,10 @@ class VPGDiffusion(DiffusionModel):
 
         if return_chain:
             chain = torch.stack(chain, dim=1)
-        return Sample(x, chain)
+        sample = Sample(x, chain if return_chain else None)
+        if logprob_horizon is not None:
+            return sample, torch.stack(logprobs, dim=1)
+        return sample
 
     # ---------- RL training ----------#
 
@@ -384,6 +403,7 @@ class VPGDiffusion(DiffusionModel):
             cond=cond,
             index=indices,
             use_base_policy=use_base_policy,
+            in_ft_suffix=True,
         )
         std = torch.exp(0.5 * logvar)
         std = torch.clip(std, min=self.min_logprob_denoising_std)
@@ -449,6 +469,7 @@ class VPGDiffusion(DiffusionModel):
             cond=cond,
             index=ddim_indices,
             use_base_policy=use_base_policy,
+            in_ft_suffix=True,
         )
         std = torch.exp(0.5 * logvar)
         std = torch.clip(std, min=self.min_logprob_denoising_std)

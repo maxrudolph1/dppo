@@ -38,7 +38,7 @@ class DextremeEnv:
             close()
 
 
-def make_dextreme(args):
+def make_dextreme(args, *, cameras=False):
     import isaacgymenvs
     from hydra import compose, initialize_config_dir
     from isaacgymenvs.utils.utils import set_seed
@@ -55,9 +55,10 @@ def make_dextreme(args):
     ):
         raise ValueError("expected a joint-absolute Allegro bundle for --num-envs")
     os.environ["ACTION_BENCH_BUNDLE"] = str(args.bundle)
+    seed = args.seed + getattr(args, "rank", 0)
     overrides = [
         "task=AllegroHandDextremeADR",
-        f"seed={args.seed}",
+        f"seed={seed}",
         f"+task.rl_device={args.device}",
         f"task.env.numEnvs={args.num_envs}",
         "task.env.asset.assetFileName=urdf/kuka_allegro_description/allegro_v4_caps.urdf",
@@ -68,14 +69,16 @@ def make_dextreme(args):
         "task.task.adr.params.action_delay_prob.limits=[0,0]",
         "task.task.adr.params.action_delay_prob.delta=0.0",
     ]
+    if cameras:
+        overrides.append("task.env.enableCameraSensors=True")
     cfg_dir = Path(isaacgymenvs.__file__).resolve().parent / "cfg"
     with initialize_config_dir(config_dir=str(cfg_dir)):
         cfg = compose(config_name="config", overrides=overrides)
-    set_seed(args.seed)
+    set_seed(seed)
     env = isaacgymenvs.make(
-        seed=args.seed, task="AllegroHandDextremeADR", num_envs=args.num_envs,
+        seed=seed, task="AllegroHandDextremeADR", num_envs=args.num_envs,
         sim_device=args.device, rl_device=args.device, headless=True,
-        force_render=False, cfg=cfg,
+        force_render=False, cfg=cfg, graphics_device_id=0 if cameras else -1,
     )
     params = cfg.train.params
     return DextremeEnv(

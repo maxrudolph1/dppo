@@ -1,10 +1,14 @@
-"""GPU-native one-step collector with separate actor and critic observations."""
+"""GPU-native DPPO collector with separate actor and critic observations."""
 
+from contextlib import nullcontext
+import itertools
 import json
 import math
+import time
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 
 from model.common.critic import CriticObs
 from model.diffusion.diffusion import DiffusionModel
@@ -93,29 +97,67 @@ class PrivilegedCritic(CriticObs):
 
 
 def condition(obs):
+    if "bc_state" in obs:
+        return {"state": obs["bc_state"], "critic": obs["critic"], "task": obs["policy"],
+                "previous_actions": obs["bc_previous"], "previous_mask": obs["bc_previous_mask"]}
     return {"state": obs["policy"].unsqueeze(1), "critic": obs["critic"]}
 
 
 @torch.no_grad()
-def collect(env, model, obs, transform, arm_dim, steps):
-    conditions, chains, logprobs, values, rewards, ends = ([] for _ in range(6))
-    for _ in range(steps):
+def collect(env, model, obs, transform, arm_dim, steps, episode_returns, episode_lengths,
+            act_steps=1, ticks_per_target=1):
+    # Allocate the final time-major layout once. Concatenating full chains
+    # would briefly double the largest allocation on the GPU.
+    conditions = {
+        key: value.new_empty((steps, *value.shape))
+        for key, value in condition(obs).items()
+    }
+    values, rewards, ends = [], [], []
+    total_reward = episode_returns.new_zeros(())
+    return_sum = episode_returns.new_zeros(())
+    length_sum = episode_lengths.new_zeros(())
+    episodes = episode_lengths.new_zeros(())
+    executed = []
+    for tick in range(steps):
         # Isaac Lab can reuse its observation buffers on subsequent steps.
-        cond = {key: value.clone() for key, value in condition(obs).items()}
-        sample = model(cond)
-        action = sample.trajectories[:, 0]
+        cond = {key: conditions[key][tick].copy_(value) for key, value in condition(obs).items()}
+        sample, old = model(cond, logprob_horizon=act_steps)
+        if tick == 0:
+            chains = sample.chains.new_empty((steps, *sample.chains.shape))
+            logprobs = old.new_empty((steps, *old.shape))
+        chains[tick].copy_(sample.chains)
+        logprobs[tick].copy_(old)
+        actions = sample.trajectories[:, :act_steps]
         commands = torch.cat(
-            (action[:, :arm_dim], action[:, arm_dim:] @ transform), dim=-1
+            (actions[..., :arm_dim], actions[..., arm_dim:] @ transform), dim=-1
         ).clamp(-1, 1)
-        obs, reward, terminated, truncated, _ = env.step(commands)
-        conditions.append(cond)
-        chains.append(sample.chains)
-        logprobs.append(
-            model.get_logprobs(cond, sample.chains).unflatten(0, (-1, DENOISING_STEPS))
-        )
+        del sample, old, actions
         values.append(model.critic(cond).flatten())
-        rewards.append(reward.clone())
-        ends.append(terminated | truncated)
+        active = torch.ones_like(episode_lengths, dtype=torch.bool)
+        count = torch.zeros_like(episode_lengths)
+        chunk_reward = torch.zeros_like(episode_returns)
+        for target in commands.unbind(1):
+            count.add_(active)
+            for _ in range(ticks_per_target):
+                # Vectorized Isaac Gym resets lanes independently. Cancel stale
+                # targets and pad reset lanes until the next policy decision.
+                command = target if act_steps == 1 else target.masked_fill(~active[:, None], 0)
+                obs, reward, terminated, truncated, _ = env.step(command)
+                done = terminated | truncated
+                chunk_reward.add_(reward.masked_fill(~active, 0))
+                active.logical_and_(~done)
+                # Episode and throughput statistics count actual simulator ticks.
+                total_reward.add_(reward.sum())
+                episode_returns.add_(reward)
+                episode_lengths.add_(1)
+                return_sum.add_(torch.where(done, episode_returns, 0).sum())
+                length_sum.add_(torch.where(done, episode_lengths, 0).sum())
+                episodes.add_(done.sum())
+                episode_returns.masked_fill_(done, 0)
+                episode_lengths.masked_fill_(done, 0)
+        executed.append(count)
+        rewards.append(chunk_reward)
+        ends.append(~active)
 
     # Treat time limits as terminal in this pilot. The auto-reset observation
     # belongs to the next episode and cannot bootstrap the previous one.
@@ -131,13 +173,15 @@ def collect(env, model, obs, transform, arm_dim, steps):
     advantage = torch.cat(advantages[::-1])
     values = torch.cat(values)
     batch = (
-        {key: torch.cat([cond[key] for cond in conditions]) for key in conditions[0]},
-        torch.cat(chains),
-        torch.cat(logprobs),
+        {key: tensor.flatten(0, 1) for key, tensor in conditions.items()},
+        chains.flatten(0, 1),
+        logprobs.flatten(0, 1),
         values,
         advantage,
+        torch.cat(executed),
     )
-    return obs, batch, torch.stack(rewards).mean()
+    ticks = steps * act_steps * ticks_per_target * len(episode_lengths)
+    return obs, batch, total_reward / ticks, return_sum, length_sum, episodes
 
 
 def pretrain_actor(model, args, transform, arm_dim, action_dim):
@@ -180,31 +224,96 @@ def pretrain_actor(model, args, transform, arm_dim, action_dim):
     print(f"demonstration_loss={loss.item():.5f}", flush=True)
 
 
-def train(env, args):
-    _, _, arm_dim, hand_dim = TASKS[args.task]
-    action_dim = arm_dim + hand_dim
-    obs, _ = env.reset(seed=args.seed)
+def build_model(obs, action_dim, device, actor=None, horizon=1,
+                denoising_steps=DENOISING_STEPS, ft_denoising_steps=None):
     actor_dim = obs["policy"].shape[-1]
     critic_dim = obs["critic"].shape[-1]
-    model = PPODiffusion(
-        actor=DiffusionMLP(action_dim, 1, actor_dim),
+    pretrained = actor is not None
+    return PPODiffusion(
+        actor=actor if pretrained else DiffusionMLP(action_dim, 1, actor_dim),
         critic=PrivilegedCritic(critic_dim, [256, 256]),
-        horizon_steps=1,
+        horizon_steps=horizon,
         obs_dim=actor_dim,
         action_dim=action_dim,
-        denoising_steps=DENOISING_STEPS,
-        ft_denoising_steps=DENOISING_STEPS,
+        denoising_steps=denoising_steps,
+        ft_denoising_steps=denoising_steps if ft_denoising_steps is None else ft_denoising_steps,
         gamma_denoising=1.0,
         clip_ploss_coef=0.1,
         clip_ploss_coef_base=0.1,
         randn_clip_value=float("inf"),
-        denoised_clip_value=None,
+        denoised_clip_value=1.0 if pretrained else None,
         min_sampling_denoising_std=0.1,
         min_logprob_denoising_std=0.1,
-        device=args.device,
+        device=device,
     )
+
+
+def save_checkpoint(output, model, optimizer, transform, iteration):
+    temporary = output / "checkpoint.tmp"
+    torch.save(
+        {"actor": model.actor_ft.state_dict(), "critic": model.critic.state_dict(),
+         "optimizer": optimizer.state_dict(), "hand_transform": transform.cpu(),
+         "iteration": iteration},
+        temporary,
+    )
+    temporary.replace(output / "checkpoint.pt")
+
+
+def average_gradients(parameters, world_size):
+    gradients = [parameter.grad for parameter in parameters]
+    flat = torch.cat([gradient.reshape(-1) for gradient in gradients])
+    dist.all_reduce(flat)
+    flat.div_(world_size)
+    for gradient, average in zip(gradients, flat.split([g.numel() for g in gradients])):
+        gradient.copy_(average.view_as(gradient))
+
+
+@torch.no_grad()
+def verify_shared_parameters(parameters):
+    local = torch.cat([p.flatten() for p in parameters])
+    reference = local.clone()
+    dist.broadcast(reference, src=0)
+    mismatch = (local != reference).any().int()
+    dist.all_reduce(mismatch, op=dist.ReduceOp.MAX)
+    if mismatch.item():
+        raise RuntimeError("Actor or critic diverged across ranks after the first update")
+
+
+def train(env, args):
+    _, _, arm_dim, hand_dim = TASKS[args.task]
+    action_dim = arm_dim + hand_dim
+    obs, _ = env.reset(seed=args.seed)
+    torch.manual_seed(args.seed)
+    act_steps = ticks_per_target = 1
+    if getattr(args, "bc_checkpoint", None) is not None:
+        from env.egostand_bc import JointHistoryEnv, load_actor
+        if torch.device(args.device).type == "cuda":
+            # Likelihoods are evaluated with different batch shapes in the
+            # collector and learner. Keep both in FP32 for the warm start.
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+        actor, config, limits = load_actor(args, obs["policy"].shape[-1])
+        env = JointHistoryEnv(env, limits, args)
+        obs = env.initialize(obs)
+        act_steps = config["act_steps"]
+        ticks_per_target = env.stride
+        steps = config["denoise"]
+        ft_steps = args.ft_denoising_steps if args.ft_denoising_steps is not None else steps
+        if not 1 <= ft_steps <= steps:
+            raise ValueError(f"Expected 1 to {steps} fine-tuned denoising steps")
+        model = build_model(obs, action_dim, args.device, actor, config["horizon"], steps, ft_steps)
+        if args.rank == 0:
+            record = {**config, "ticks_per_target": ticks_per_target, "denoising_steps": steps, "ft_denoising_steps": ft_steps}
+            (args.output / "bc_model.json").write_text(json.dumps(record, indent=2) + "\n")
+    else:
+        model = build_model(obs, action_dim, args.device)
+    parameters = list(model.actor_ft.parameters()) + list(model.critic.parameters())
+    torch.manual_seed(args.seed + args.rank)
+    primary = args.rank == 0
+    distributed = args.world_size > 1
     transform, artifact = hand_transform(args.task, args.basis, args.prior, args.device)
-    (args.output / "prior.json").write_text(json.dumps({"artifact": artifact}) + "\n")
+    if primary:
+        (args.output / "prior.json").write_text(json.dumps({"artifact": artifact}) + "\n")
     if args.demonstrations is not None:
         pretrain_actor(model, args, transform, arm_dim, action_dim)
     if args.actor_weights is not None:
@@ -215,43 +324,88 @@ def train(env, args):
         [{"params": model.actor_ft.parameters(), "lr": 1e-4},
          {"params": model.critic.parameters(), "lr": 1e-3}]
     )
-    for iteration in range(1, args.iterations + 1):
-        obs, batch, reward = collect(env, model, obs, transform, arm_dim, args.rollout_steps)
-        cond, chains, old_logprobs, values, advantage = batch
-        transitions = len(values)
-        order = torch.randperm(transitions * DENOISING_STEPS, device=args.device)
-        returns = advantage + values
-        for minibatch, indices in enumerate(order.tensor_split(math.ceil(len(order) / 1024))):
-            row, step = indices // DENOISING_STEPS, indices % DENOISING_STEPS
-            inputs = {key: value[row] for key, value in cond.items()}
-            previous, following = chains[row, step], chains[row, step + 1]
-            old = old_logprobs[row, step]
-            if minibatch == 0:
-                with torch.no_grad():
-                    recomputed = model.get_logprobs_subsample(
-                        inputs, previous, following, step
-                    )
-                    torch.testing.assert_close(recomputed, old, atol=1e-3, rtol=1e-3)
-            pg, _, value_loss, *_ = model.loss(
-                inputs, previous, following, step, returns[row], values[row],
-                advantage[row], old, reward_horizon=1,
+    episode_returns = obs["policy"].new_zeros(args.num_envs)
+    episode_lengths = episode_returns.new_zeros(args.num_envs, dtype=torch.int64)
+    started = time.monotonic()
+    metrics_file = (args.output / "metrics.jsonl").open("x") if primary else nullcontext()
+    iterations = itertools.count(1) if args.iterations is None else range(1, args.iterations + 1)
+    with metrics_file as metrics:
+        for iteration in iterations:
+            obs, batch, reward, return_sum, length_sum, count = collect(
+                env, model, obs, transform, arm_dim, args.rollout_steps,
+                episode_returns, episode_lengths, act_steps, ticks_per_target,
             )
-            loss = pg + 0.5 * value_loss
-            if not torch.isfinite(loss):
-                raise RuntimeError("Nonfinite DPPO loss")
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                list(model.actor_ft.parameters()) + list(model.critic.parameters()), 1.0,
-                error_if_nonfinite=True,
-            )
-            optimizer.step()
-        print(f"iteration={iteration} mean_step_reward={reward.item():.5f}", flush=True)
-    torch.save(
-        {"actor": model.actor_ft.state_dict(), "critic": model.critic.state_dict(),
-         "optimizer": optimizer.state_dict(), "hand_transform": transform.cpu()},
-        args.output / "checkpoint.pt",
-    )
+            cond, chains, old_logprobs, values, advantage, executed = batch
+            transitions = len(values)
+            denoising_steps = model.ft_denoising_steps
+            order = torch.randperm(transitions * denoising_steps, device=args.device)
+            returns = advantage + values
+            for minibatch, indices in enumerate(order.tensor_split(math.ceil(len(order) / 1024))):
+                row, step = indices // denoising_steps, indices % denoising_steps
+                inputs = {key: value[row] for key, value in cond.items()}
+                previous, following = chains[row, step], chains[row, step + 1]
+                old = old_logprobs[row, step]
+                if minibatch == 0:
+                    with torch.no_grad():
+                        recomputed = model.get_logprobs_subsample(
+                            inputs, previous, following, step
+                        )
+                        torch.testing.assert_close(recomputed[:, :act_steps], old, atol=1e-3, rtol=1e-3)
+                pg, _, value_loss, *_ = model.loss(
+                    inputs, previous, following, step, returns[row], values[row],
+                    advantage[row], old, reward_horizon=act_steps,
+                    executed_steps=executed[row] if act_steps > 1 else None,
+                )
+                loss = pg + 0.5 * value_loss
+                if not torch.isfinite(loss):
+                    raise RuntimeError("Nonfinite DPPO loss")
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                if distributed:
+                    average_gradients(parameters, args.world_size)
+                torch.nn.utils.clip_grad_norm_(
+                    parameters, 1.0,
+                    error_if_nonfinite=True,
+                )
+                optimizer.step()
+                if distributed and iteration == 1 and minibatch == 0:
+                    verify_shared_parameters(parameters)
+                    if primary:
+                        print(f"Verified identical actor and critic on {args.world_size} ranks", flush=True)
+            # Release rollout storage before collecting the next batch.
+            del batch, cond, chains, old_logprobs
+            stats = torch.stack((reward.double(), return_sum, length_sum, count))
+            if distributed:
+                dist.reduce(stats, dst=0)
+            elapsed = time.monotonic() - started
+            if primary:
+                reward_total, returns_total, lengths_total, episodes = stats.tolist()
+                row = {
+                    "iteration": iteration,
+                    "policy_decisions": iteration * args.num_envs * args.world_size * args.rollout_steps,
+                    "environment_steps": (iteration * args.num_envs * args.world_size
+                                          * args.rollout_steps * act_steps * ticks_per_target),
+                    "elapsed_seconds": elapsed,
+                    "mean_step_reward": reward_total / args.world_size,
+                    "episodes": int(episodes),
+                    "episode_return_sum": returns_total,
+                    "episode_length_sum": int(lengths_total),
+                }
+                metrics.write(json.dumps(row, allow_nan=False) + "\n")
+                metrics.flush()
+                print(f"iteration={iteration} mean_step_reward={row['mean_step_reward']:.5f}", flush=True)
+                if args.checkpoint_every and iteration % args.checkpoint_every == 0:
+                    save_checkpoint(args.output, model, optimizer, transform, iteration)
+            if args.time_limit_seconds is not None:
+                stop = elapsed >= args.time_limit_seconds
+                if distributed:
+                    signal = torch.tensor(primary and stop, device=args.device)
+                    dist.broadcast(signal, src=0)
+                    stop = signal.item()
+                if stop:
+                    break
+    if primary:
+        save_checkpoint(args.output, model, optimizer, transform, iteration)
 
 
 class MockEnv:

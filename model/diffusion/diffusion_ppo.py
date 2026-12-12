@@ -66,6 +66,7 @@ class PPODiffusion(VPGDiffusion):
         oldlogprobs,
         use_bc_loss=False,
         reward_horizon=4,
+        executed_steps=None,
     ):
         """
         PPO loss
@@ -78,6 +79,7 @@ class PPODiffusion(VPGDiffusion):
         values: (B, )
         advantages: (B,)
         oldlogprobs: (B, K, Ta, Da)
+        executed_steps: optional per-row target counts before termination
         use_bc_loss: whether to add BC regularization loss
         reward_horizon: action horizon that backpropagates gradient
         """
@@ -97,9 +99,19 @@ class PPODiffusion(VPGDiffusion):
         newlogprobs = newlogprobs[:, :reward_horizon, :]
         oldlogprobs = oldlogprobs[:, :reward_horizon, :]
 
-        # Get the logprobs - batch over B and denoising steps
-        newlogprobs = newlogprobs.mean(dim=(-1, -2)).view(-1)
-        oldlogprobs = oldlogprobs.mean(dim=(-1, -2)).view(-1)
+        if executed_steps is None:
+            newlogprobs = newlogprobs.mean(dim=(-1, -2)).view(-1)
+            oldlogprobs = oldlogprobs.mean(dim=(-1, -2)).view(-1)
+        else:
+            # A reset cancels the rest of that environment's action chunk.
+            positions = torch.arange(reward_horizon, device=newlogprobs.device)
+            valid = positions[None, :] < executed_steps[:, None]
+            def executed_mean(logprobs):
+                per_target = logprobs.mean(dim=-1)
+                return per_target.masked_fill(~valid, 0).sum(dim=1) / executed_steps
+
+            newlogprobs = executed_mean(newlogprobs)
+            oldlogprobs = executed_mean(oldlogprobs)
 
         bc_loss = 0
         if use_bc_loss:
@@ -134,14 +146,9 @@ class PPODiffusion(VPGDiffusion):
         advantage_max = torch.quantile(advantages, self.clip_advantage_upper_quantile)
         advantages = advantages.clamp(min=advantage_min, max=advantage_max)
 
-        # denoising discount
-        discount = torch.tensor(
-            [
-                self.gamma_denoising ** (self.ft_denoising_steps - i - 1)
-                for i in denoising_inds
-            ]
-        ).to(self.device)
-        advantages *= discount
+        if self.gamma_denoising != 1.0:
+            exponent = self.ft_denoising_steps - 1 - denoising_inds
+            advantages = advantages * torch.pow(self.gamma_denoising, exponent)
 
         # get ratio
         logratio = newlogprobs - oldlogprobs

@@ -5,8 +5,9 @@
 | `dextreme` | Right Allegro | 16 hand | Isaac Gym Preview 4, Python 3.8 |
 | `simtoolreal` | Left Sharpa | 7 arm, 22 hand | Isaac Sim / Isaac Lab, Python 3.11 |
 
-Both pilots use one environment step per decision, four stochastic denoising
-steps, and GPU-resident rollout collection. The actor sees the native policy
+The scratch pilots use one environment step per decision, four stochastic
+denoising steps, and GPU-resident rollout collection. The EgoStand BC
+adapter uses the action chunks described below. The actor sees the native policy
 observations and the value network sees the privileged observations. Hosts own
 the reward, curriculum, filtering, and reset behavior. The pilots treat time
 limits as terminal and preserve the denoising chain used for likelihoods before
@@ -38,6 +39,22 @@ Each prior JSON contains its basis artifact ID, canonical joint order, limits,
 and transform. The DeXtreme bundle uses the public Action-Bench joint-absolute
 export and has to match the training environment count. The Python 3.8 trainer
 consumes these exported files without importing the modern Action-Bench package.
+
+## Size a DeXtreme run
+
+Each GPU hosts the full environment count in the bundle. The launcher reads
+that count by default. An explicit `--num-envs` must match. Export a bundle
+for each candidate size and test the largest fine-tuned suffix with the
+intended backbone and rollout length. Check GPU and host memory during both
+collection and optimization, and check the simulator log for dropped contacts.
+A larger environment count also increases PPO minibatches per iteration.
+Keep this count fixed across arms when comparing them.
+
+For a multi-GPU run use `torchrun --standalone --nproc_per_node=N` with
+`-m script.train_dexterous` and the same training arguments on every rank.
+Each rank samples its own trajectories and normalizes advantages locally.
+The trainer averages actor and critic gradients before clipping and each
+Adam step. Rank zero records the global step count and shared checkpoint.
 
 ## Run an infrastructure smoke check
 
@@ -111,3 +128,48 @@ The pilot saves `pretrained_actor.pt` after behavior cloning. Pass
 `--actor-weights` to reuse those weights with the original basis and actor
 schema. Simulator rollout resume and task-success evaluation require separate
 entry points.
+
+## Initialize DeXtreme from EgoStand joint-pose BC
+
+Use the joint-absolute Allegro bundle with a matching environment count. Pass
+`--bc-checkpoint /path/to/best.pt --bc-source /path/to/research/diffusion_bc`.
+The trainer loads EMA weights for either backbone and checks the saved joint
+order and model-source hashes. It retains the 20-step cosine schedule.
+
+Prediction and execution follow the DPPO Robomimic Transport presets.
+
+| Backbone | Predicted targets | Executed targets |
+| --- | ---: | ---: |
+| [MLP](../cfg/robomimic/finetune/transport/ft_ppo_diffusion_mlp.yaml) | 8 | 8 |
+| [U-Net](../cfg/robomimic/finetune/transport/ft_ppo_diffusion_unet.yaml) | 16 | 8 |
+
+The MLP needs an eight-target checkpoint. The temporal U-Net can reuse
+eight-target weights on a 16-target input. This extends the sequence length
+at fine-tuning time. Check `pretrain_horizon`, `horizon`, `act_steps` and
+`ticks_per_target` in `bc_model.json` to distinguish the two stages.
+
+The adapter converts measured poses and applied commands through radians
+between ManipTrans and Isaac Gym joint orders and limits. It samples four
+poses and four previous commands at 10 Hz and clears history at reset. Each
+target lasts three DeXtreme control ticks at 30 Hz. A complete eight-target
+chunk takes 24 ticks (0.8 seconds). The default BC rollout contains eight
+policy decisions per environment to bound chain storage for the longer
+U-Net horizon. `--rollout-steps` counts decisions. `environment_steps`
+counts physical control ticks summed across environments and GPUs.
+
+The learner sums rewards until the first termination or truncation and
+computes GAE per decision. A reset cancels remaining targets for that
+environment. The synchronous simulator advances reset lanes with zero
+normalized commands until the next decision. Their post-reset rewards count
+in episode metrics and stay out of the preceding chunk's PPO return. PPO
+averages log probabilities over targets that actually started, counting a
+partially executed target once. The first minibatch checks stored likelihoods
+against a fresh evaluation.
+
+A zero-initialized adapter adds the native actor observations as task
+conditioning during PPO. The critic retains its native privileged inputs.
+
+Use `--ft-denoising-steps K` to update the final `K` reverse steps during
+PPO. The frozen EMA actor runs the preceding steps from the same full
+20-step checkpoint schedule. For example, `--ft-denoising-steps 5` runs
+timesteps 19 through 5 with the frozen actor and 4 through 0 with the PPO actor.
