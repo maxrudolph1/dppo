@@ -8,6 +8,13 @@ Local artifact references use `$DEX_RUNS` for the dexterous run directory and `$
 
 ## Table of contents
 
+- [A028 — Record scratch DPPO validation and sweep design](#a028)
+- [A027 — Train chunked DeXtreme denoisers directly from task observations](#a027)
+- [A026 — Separate prediction length from DeXtreme execution time](#a026)
+- [A025 — Count native reach bonuses across rollout boundaries](#a025)
+- [A024 — Fix single-step clipping and track completed goals](#a024)
+- [A023 — Validate real distributed DeXtreme updates from 6 Hz BC](#a023)
+- [A022 — Verify 6 Hz EgoStand actors in the synchronized trainer](#a022)
 - [A021 — Execute Transport action chunks in the DeXtreme BC sweep](#a021)
 - [A020 — Synchronize DPPO gradients and scale the DeXtreme rollout](#a020)
 - [A019 — Submit the five-million-step DeXtreme sweep](#a019)
@@ -29,6 +36,64 @@ Local artifact references use `$DEX_RUNS` for the dexterous run directory and `$
 - [A003 — Add a standalone evaluation workflow](#a003)
 - [A002 — Simplify pre-training data and support observation history](#a002)
 - [A001 — Release the initial DPPO implementation](#a001)
+
+<a id="a028"></a>
+
+## A028 — 2026-12-13 10:30:56 -0600 — Record scratch DPPO validation and sweep design
+
+Recorded [the scratch comparison](experiment_logbook.md#e001) from saved simulator metrics, performance windows and evaluation JSON for [A027](#a027).
+
+Verified three synchronized ranks, 1,024 environments per rank and offline W&B logging. The two eight-target checkpoints each scored zero successes. The other execution lengths have synthetic coverage. No new training was launched while documenting the checks.
+
+<a id="a027"></a>
+
+## A027 — 2026-12-13 10:23:07 -0600 — Train chunked DeXtreme denoisers directly from task observations
+
+Extended [A026](#a026) with [scratch training](dexterous-dppo.md) for a 16-target U-Net and eight-target MLP. Both use the current native policy observation, a privileged critic, normalized joint targets and 20 trainable denoising transitions. The [CLI](../script/train_dexterous.py) rejects external weights, demonstrations, human priors, invalid lengths and holds longer than one tick. Saved timing and model metadata in scratch_model.json for evaluation.
+
+Verified the rejection cases and one synthetic update for each architecture at 1, 2, 4 and 8 executed targets. Both eight-target policies completed 20 distributed updates on three GPUs with finite checkpoints, matched environment-step totals and synchronized parameters after the first minibatch.
+
+<a id="a026"></a>
+
+## A026 — 2026-12-13 10:05:46 -0600 — Separate prediction length from DeXtreme execution time
+
+Following [A025](#a025), preserved the pretrained prediction lengths and 6 Hz pose history while changing the default BC execution to one target for one 30 Hz tick. The [trainer](../script/train_dexterous.py) accepts a five-tick hold and checks multi-target timing against the pretrained spacing. The [collector](../env/dexterous_dppo.py) clears stale commands after termination within a hold and discounts rewards and GAE using 0.998 and 0.95 per control tick. Raw performance totals remain undiscounted.
+
+Checked reset masking and discounting with synthetic lanes and trained both architectures at both rates on three GPUs. The 30 Hz MLP and 6 Hz U-Net reached 983,040 transitions in 20 and 16 updates respectively. Both checkpoints loaded and ran through evaluation. See [timing notes](dexterous-dppo.md).
+
+<a id="a025"></a>
+
+## A025 — 2026-12-12 18:20:30 -0600 — Count native reach bonuses across rollout boundaries
+
+Corrected the [A024](#a024) goal counter after a simulator check exposed duplicate cumulative objectives during deferred ADR resets.
+
+The [collector](../env/dexterous_dppo.py) now carries per-lane reach bonus counts across updates and clears them after recording a completion. An initial single-GPU check recorded 18 cumulative goals for nine actual bonuses. A fresh two-rank check with two 1,024-environment shards and 12 decisions per rank matched the shared training observer on 12,710 completed episodes and nine goals in 983,040 environment steps. Training rewards and loss calculations are unchanged. Historical metrics were left intact.
+
+<a id="a024"></a>
+
+## A024 — 2026-12-12 15:32:22 -0600 — Fix single-step clipping and track completed goals
+
+The one-step U-Net check produced a nonfinite loss. The [PPO loss](../model/diffusion/diffusion_ppo.py) now uses the configured clip coefficient directly for one transition and interpolates only for longer chains. The [collector](../env/dexterous_dppo.py) aggregates the terminal objective across ranks and reports goals per completed episode.
+
+Short DeXtreme checks passed at depths one and twenty for both 6 Hz architectures and five for the U-Net. The single-GPU U-Net depth-one rerun finished two updates at 163,840 simulator steps with finite weights and all 200 matched actor tensors changed from the EMA. The staged comparison uses the patched source. No full run was submitted.
+
+<a id="a023"></a>
+
+## A023 — 2026-12-12 15:15:33 -0600 — Validate real distributed DeXtreme updates from 6 Hz BC
+
+Verified the [A022](#a022) adapter with GPU PhysX and NCCL on three 40 GB A100s using the 6 Hz U-Net.
+
+**Replay**. Use the [distributed launcher](dexterous-dppo.md#size-a-dextreme-run) with three ranks, a joint-absolute bundle for 1,024 environments per rank and the 71,000-step EMA. Pass `--task dextreme --basis joint --seed 101 --ft-denoising-steps 5 --rollout-steps 2 --iterations 2` with the installation record, bundle, BC checkpoint, BC source and fresh output. Repeat in a separate directory with eight rollout steps and one iteration. The runs completed 491,520 and 983,040 simulator ticks respectively. Both passed cross-rank verification, saved finite actor and critic parameters, and changed every shared pretrained actor tensor. These brief checks do not measure learning progress.
+
+<a id="a022"></a>
+
+## A022 — 2026-12-12 15:05:00 -0600 — Verify 6 Hz EgoStand actors in the synchronized trainer
+
+The local DeXtreme adapter now accepts 6 Hz and 10 Hz BC checkpoints with four poses and either zero or four previous targets.
+
+**Timing**. For [A021](#a021) the 30 Hz controller now holds a target for five ticks at 6 Hz or three ticks at 10 Hz. Derive history sizes and spacing from this stride and omit previous commands for pose-only policies. The checkpoint source checks and prediction and execution horizons remain in place.
+
+**Verification**. With Python 3.8 and torch 2.4.1, run `python -m script.train_dexterous --task dextreme --mock --device cuda:0 --basis joint --bc-source "$bc_source" --bc-checkpoint "$checkpoint" --ft-denoising-steps 5 --num-envs 8 --rollout-steps 2 --iterations 2 --output "$fresh"` separately for the U-Net, pose-only U-Net and MLP. Each completed 1,280 synthetic ticks, changed actor weights and saved finite parameters. Repeating the U-Net check on CPU with three torchrun processes verified shared actor and critic weights. Real simulator and NCCL checks remain outstanding.
 
 <a id="a021"></a>
 

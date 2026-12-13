@@ -35,10 +35,24 @@ def main():
     initialization.add_argument("--bc-checkpoint", type=Path, help="EgoStand diffusion BC checkpoint")
     parser.add_argument("--bc-source", type=Path, help="Directory containing the checkpoint policy.py")
     parser.add_argument("--ft-denoising-steps", type=int, help="Update only this many final BC denoising steps")
+    parser.add_argument("--scratch-architecture", choices=("unet", "dppo_mlp"))
+    parser.add_argument("--act-steps", type=int, default=1, help="Targets executed before replanning")
+    parser.add_argument("--ticks-per-target", type=int, default=1, help="Simulator control ticks per target")
     parser.add_argument("--bc-steps", type=int, default=1000)
     args = parser.parse_args()
     if args.rollout_steps is None:
-        args.rollout_steps = 8 if args.bc_checkpoint else 16
+        args.rollout_steps = 16
+    if min(args.act_steps, args.ticks_per_target) < 1:
+        parser.error("Execution horizon and target duration must be positive")
+    if args.scratch_architecture:
+        if args.task != "dextreme" or args.basis != "joint" or any((
+            args.bc_checkpoint, args.bc_source, args.demonstrations, args.actor_weights, args.prior,
+        )):
+            parser.error("Scratch training requires DeXtreme joint control without weights or demonstrations")
+        if args.ticks_per_target != 1 or args.act_steps > (16 if args.scratch_architecture == "unet" else 8):
+            parser.error("Scratch actions use 30 Hz and must fit the prediction horizon")
+    elif not args.bc_checkpoint and (args.act_steps, args.ticks_per_target) != (1, 1):
+        parser.error("Multi-tick execution requires a BC checkpoint or scratch architecture")
     if args.num_envs is None:
         args.num_envs = 32
         if args.bundle is not None:

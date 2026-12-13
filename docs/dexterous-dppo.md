@@ -5,7 +5,7 @@
 | `dextreme` | Right Allegro | 16 hand | Isaac Gym Preview 4, Python 3.8 |
 | `simtoolreal` | Left Sharpa | 7 arm, 22 hand | Isaac Sim / Isaac Lab, Python 3.11 |
 
-The scratch pilots use one environment step per decision, four stochastic
+The original single-action pilots use one environment step per decision, four stochastic
 denoising steps, and GPU-resident rollout collection. The EgoStand BC
 adapter uses the action chunks described below. The actor sees the native policy
 observations and the value network sees the privileged observations. Hosts own
@@ -17,6 +17,12 @@ The `joint` condition uses normalized joint coordinates. The `human` condition
 uses a fixed full-rank transform derived from the shipped human Eigen basis.
 Average hand-command variance is matched before clipping. Arm commands are
 unchanged by the transform.
+
+## Train chunked DeXtreme policies from scratch
+
+Choose `--basis joint --scratch-architecture unet` or `--basis joint --scratch-architecture dppo_mlp`. These use randomly initialized denoisers with 16 or eight predicted 30 Hz joint targets respectively. The model directly conditions on the current policy observation. The CLI rejects demonstration files, human priors, BC checkpoints and external actor weights. The critic and all 20 denoising transitions train from the first update. The simulator discount is 0.998 per tick with GAE parameter 0.95.
+
+For an execution length K of 1, 2, 4 or 8, use `--act-steps K`, `--ticks-per-target 1` and set `--rollout-steps` to 16 divided by K. The learner scores the executed prefix and masks targets canceled by a reset. `scratch_model.json` records timing, architecture and trainable depth alongside the run configuration.
 
 ## Export the fitted human priors
 
@@ -136,35 +142,40 @@ Use the joint-absolute Allegro bundle with a matching environment count. Pass
 The trainer loads EMA weights for either backbone and checks the saved joint
 order and model-source hashes. It retains the 20-step cosine schedule.
 
-Prediction and execution follow the DPPO Robomimic Transport presets.
+The MLP predicts eight targets and the U-Net predicts sixteen. Both execute
+only the first target by default and replan from the latest observation every
+30 Hz control tick. The prediction networks, the 20 denoising steps, and
+history sampling at the pretrained rate are unchanged. A 6 Hz checkpoint
+uses five ticks between stored poses even when it replans at 30 Hz.
 
-| Backbone | Predicted targets | Executed targets |
-| --- | ---: | ---: |
-| [MLP](../cfg/robomimic/finetune/transport/ft_ppo_diffusion_mlp.yaml) | 8 | 8 |
-| [U-Net](../cfg/robomimic/finetune/transport/ft_ppo_diffusion_unet.yaml) | 16 | 8 |
-
-The MLP needs an eight-target checkpoint. The temporal U-Net can reuse
-eight-target weights on a 16-target input. This extends the sequence length
-at fine-tuning time. Check `pretrain_horizon`, `horizon`, `act_steps` and
-`ticks_per_target` in `bc_model.json` to distinguish the two stages.
+| Execution | Arguments for a 6 Hz checkpoint | Decisions per rollout | Control ticks per rollout |
+| --- | --- | ---: | ---: |
+| 30 Hz | `--act-steps 1 --ticks-per-target 1 --rollout-steps 16` | 16 | 16 |
+| 6 Hz | `--act-steps 1 --ticks-per-target 5 --rollout-steps 4` | 4 | 20 |
+| Historical 0.75 Hz timing | `--act-steps 8 --ticks-per-target 5 --rollout-steps 8` | 8 | 320 |
 
 The adapter converts measured poses and applied commands through radians
-between ManipTrans and Isaac Gym joint orders and limits. It samples four
-poses and four previous commands at 10 Hz and clears history at reset. Each
-target lasts three DeXtreme control ticks at 30 Hz. A complete eight-target
-chunk takes 24 ticks (0.8 seconds). The default BC rollout contains eight
-policy decisions per environment to bound chain storage for the longer
-U-Net horizon. `--rollout-steps` counts decisions. `environment_steps`
-counts physical control ticks summed across environments and GPUs.
+between ManipTrans and Isaac Gym joint orders and limits. Multiple executed
+targets must use their original spacing. For a 10 Hz checkpoint the native
+hold is three ticks. Check `history_stride`, `horizon`, `act_steps`,
+`ticks_per_target` and `replan_hz` in `bc_model.json`. The `hz` field
+describes the source data. `environment_steps` counts control ticks across
+all lanes and GPUs.
 
-The learner sums rewards until the first termination or truncation and
-computes GAE per decision. A reset cancels remaining targets for that
-environment. The synchronous simulator advances reset lanes with zero
-normalized commands until the next decision. Their post-reset rewards count
-in episode metrics and stay out of the preceding chunk's PPO return. PPO
-averages log probabilities over targets that actually started, counting a
-partially executed target once. The first minibatch checks stored likelihoods
-against a fresh evaluation.
+The BC learner now uses the DeXtreme PPO discount 0.998 and GAE parameter
+0.95 on a per-tick clock. For a decision lasting D ticks the critic target
+uses the discounted reward sum within the decision, bootstrap factor
+0.998^D and trace decay (0.998 × 0.95)^D. Advantages are computed at
+decision boundaries. Reported performance stays undiscounted. Previous
+runs used an undiscounted chunk sum and 0.99 per decision, so selecting
+the historical timing alone does not reproduce that training objective.
+
+A reset cancels any remaining held commands and subsequent targets for
+that lane. The simulator advances reset lanes with zero normalized
+commands until the next decision. Their post-reset rewards count in
+performance statistics and stay out of the preceding decision's return.
+PPO scores only targets actually started, counting a partially executed
+target once. The first minibatch checks stored likelihoods.
 
 A zero-initialized adapter adds the native actor observations as task
 conditioning during PPO. The critic retains its native privileged inputs.

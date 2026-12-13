@@ -98,14 +98,16 @@ class PrivilegedCritic(CriticObs):
 
 def condition(obs):
     if "bc_state" in obs:
-        return {"state": obs["bc_state"], "critic": obs["critic"], "task": obs["policy"],
-                "previous_actions": obs["bc_previous"], "previous_mask": obs["bc_previous_mask"]}
+        inputs = {"state": obs["bc_state"], "critic": obs["critic"], "task": obs["policy"]}
+        if obs["bc_previous"] is not None:
+            inputs.update(previous_actions=obs["bc_previous"], previous_mask=obs["bc_previous_mask"])
+        return inputs
     return {"state": obs["policy"].unsqueeze(1), "critic": obs["critic"]}
 
 
 @torch.no_grad()
 def collect(env, model, obs, transform, arm_dim, steps, episode_returns, episode_lengths,
-            act_steps=1, ticks_per_target=1):
+            act_steps=1, ticks_per_target=1, episode_goals=None, tick_gamma=None):
     # Allocate the final time-major layout once. Concatenating full chains
     # would briefly double the largest allocation on the GPU.
     conditions = {
@@ -117,6 +119,10 @@ def collect(env, model, obs, transform, arm_dim, steps, episode_returns, episode
     return_sum = episode_returns.new_zeros(())
     length_sum = episode_lengths.new_zeros(())
     episodes = episode_lengths.new_zeros(())
+    successes = episode_returns.new_zeros(())
+    duration = act_steps * ticks_per_target
+    discount = tick_gamma ** duration if tick_gamma is not None else 0.99
+    trace = 0.95 ** duration if tick_gamma is not None else 0.95
     executed = []
     for tick in range(steps):
         # Isaac Lab can reuse its observation buffers on subsequent steps.
@@ -136,15 +142,18 @@ def collect(env, model, obs, transform, arm_dim, steps, episode_returns, episode
         active = torch.ones_like(episode_lengths, dtype=torch.bool)
         count = torch.zeros_like(episode_lengths)
         chunk_reward = torch.zeros_like(episode_returns)
+        weight = 1.0
         for target in commands.unbind(1):
             count.add_(active)
             for _ in range(ticks_per_target):
                 # Vectorized Isaac Gym resets lanes independently. Cancel stale
                 # targets and pad reset lanes until the next policy decision.
-                command = target if act_steps == 1 else target.masked_fill(~active[:, None], 0)
-                obs, reward, terminated, truncated, _ = env.step(command)
+                command = target if duration == 1 else target.masked_fill(~active[:, None], 0)
+                obs, reward, terminated, truncated, extras = env.step(command)
                 done = terminated | truncated
-                chunk_reward.add_(reward.masked_fill(~active, 0))
+                chunk_reward.add_(reward.masked_fill(~active, 0), alpha=weight)
+                if tick_gamma is not None:
+                    weight *= tick_gamma
                 active.logical_and_(~done)
                 # Episode and throughput statistics count actual simulator ticks.
                 total_reward.add_(reward.sum())
@@ -153,6 +162,12 @@ def collect(env, model, obs, transform, arm_dim, steps, episode_returns, episode
                 return_sum.add_(torch.where(done, episode_returns, 0).sum())
                 length_sum.add_(torch.where(done, episode_lengths, 0).sum())
                 episodes.add_(done.sum())
+                if episode_goals is not None:
+                    # ADR can repeat a terminal objective while the reset is pending.
+                    # Each native reach bonus records exactly one goal event.
+                    episode_goals.add_(extras["episode_cumulative"]["reach_goal_rew"] > 0)
+                    successes.add_(torch.where(done, episode_goals, 0).sum())
+                    episode_goals.masked_fill_(done, 0)
                 episode_returns.masked_fill_(done, 0)
                 episode_lengths.masked_fill_(done, 0)
         executed.append(count)
@@ -166,8 +181,8 @@ def collect(env, model, obs, transform, arm_dim, steps, episode_returns, episode
     advantages = []
     for value, reward, end in zip(reversed(values), reversed(rewards), reversed(ends)):
         continuation = ~end
-        delta = reward + 0.99 * continuation * next_value - value
-        advantage = delta + 0.99 * 0.95 * continuation * advantage
+        delta = reward + discount * continuation * next_value - value
+        advantage = delta + discount * trace * continuation * advantage
         advantages.append(advantage)
         next_value = value
     advantage = torch.cat(advantages[::-1])
@@ -181,7 +196,7 @@ def collect(env, model, obs, transform, arm_dim, steps, episode_returns, episode
         torch.cat(executed),
     )
     ticks = steps * act_steps * ticks_per_target * len(episode_lengths)
-    return obs, batch, total_reward / ticks, return_sum, length_sum, episodes
+    return obs, batch, total_reward / ticks, return_sum, length_sum, episodes, successes
 
 
 def pretrain_actor(model, args, transform, arm_dim, action_dim):
@@ -224,13 +239,24 @@ def pretrain_actor(model, args, transform, arm_dim, action_dim):
     print(f"demonstration_loss={loss.item():.5f}", flush=True)
 
 
+def scratch_actor(architecture, obs_dim, horizon):
+    if architecture == "dppo_mlp":
+        return DiffusionMLP(16, horizon, obs_dim)
+    if architecture != "unet":
+        raise ValueError(architecture)
+    from model.diffusion.unet import Unet1D
+    return Unet1D(action_dim=16, cond_dim=obs_dim, diffusion_step_embed_dim=16,
+                  dim=64, dim_mults=(1, 2, 4), kernel_size=5, n_groups=8,
+                  smaller_encoder=False, cond_predict_scale=True, groupnorm_eps=1e-4)
+
+
 def build_model(obs, action_dim, device, actor=None, horizon=1,
                 denoising_steps=DENOISING_STEPS, ft_denoising_steps=None):
     actor_dim = obs["policy"].shape[-1]
     critic_dim = obs["critic"].shape[-1]
-    pretrained = actor is not None
+    custom_actor = actor is not None
     return PPODiffusion(
-        actor=actor if pretrained else DiffusionMLP(action_dim, 1, actor_dim),
+        actor=actor if custom_actor else DiffusionMLP(action_dim, 1, actor_dim),
         critic=PrivilegedCritic(critic_dim, [256, 256]),
         horizon_steps=horizon,
         obs_dim=actor_dim,
@@ -241,7 +267,7 @@ def build_model(obs, action_dim, device, actor=None, horizon=1,
         clip_ploss_coef=0.1,
         clip_ploss_coef_base=0.1,
         randn_clip_value=float("inf"),
-        denoised_clip_value=1.0 if pretrained else None,
+        denoised_clip_value=1.0 if custom_actor else None,
         min_sampling_denoising_std=0.1,
         min_logprob_denoising_std=0.1,
         device=device,
@@ -285,7 +311,23 @@ def train(env, args):
     obs, _ = env.reset(seed=args.seed)
     torch.manual_seed(args.seed)
     act_steps = ticks_per_target = 1
-    if getattr(args, "bc_checkpoint", None) is not None:
+    tick_gamma = None
+    if getattr(args, "scratch_architecture", None):
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        arch = args.scratch_architecture
+        horizon = 16 if arch == "unet" else 8
+        act_steps = args.act_steps
+        tick_gamma = 0.998
+        actor = scratch_actor(arch, obs["policy"].shape[-1], horizon)
+        model = build_model(obs, action_dim, args.device, actor, horizon, 20, 20)
+        if args.rank == 0:
+            record = dict(initialization="scratch", architecture=arch, horizon=horizon,
+                          act_steps=act_steps, ticks_per_target=1, hz=30, replan_hz=30 / act_steps,
+                          tick_gamma=tick_gamma, tick_lambda=0.95, denoise=20,
+                          denoising_steps=20, ft_denoising_steps=20)
+            (args.output / "scratch_model.json").write_text(json.dumps(record, indent=2) + "\n")
+    elif getattr(args, "bc_checkpoint", None) is not None:
         from env.egostand_bc import JointHistoryEnv, load_actor
         if torch.device(args.device).type == "cuda":
             # Likelihoods are evaluated with different batch shapes in the
@@ -293,17 +335,18 @@ def train(env, args):
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
         actor, config, limits = load_actor(args, obs["policy"].shape[-1])
-        env = JointHistoryEnv(env, limits, args)
+        env = JointHistoryEnv(env, limits, args, config)
         obs = env.initialize(obs)
         act_steps = config["act_steps"]
-        ticks_per_target = env.stride
+        ticks_per_target = config["ticks_per_target"]
+        tick_gamma = 0.998  # Match DeXtreme PPO at the 30 Hz control clock.
         steps = config["denoise"]
         ft_steps = args.ft_denoising_steps if args.ft_denoising_steps is not None else steps
         if not 1 <= ft_steps <= steps:
             raise ValueError(f"Expected 1 to {steps} fine-tuned denoising steps")
         model = build_model(obs, action_dim, args.device, actor, config["horizon"], steps, ft_steps)
         if args.rank == 0:
-            record = {**config, "ticks_per_target": ticks_per_target, "denoising_steps": steps, "ft_denoising_steps": ft_steps}
+            record = {**config, "tick_gamma": tick_gamma, "tick_lambda": 0.95, "denoising_steps": steps, "ft_denoising_steps": ft_steps}
             (args.output / "bc_model.json").write_text(json.dumps(record, indent=2) + "\n")
     else:
         model = build_model(obs, action_dim, args.device)
@@ -326,14 +369,16 @@ def train(env, args):
     )
     episode_returns = obs["policy"].new_zeros(args.num_envs)
     episode_lengths = episode_returns.new_zeros(args.num_envs, dtype=torch.int64)
+    episode_goals = (torch.zeros_like(episode_lengths)
+                     if args.task == "dextreme" and not args.mock else None)
     started = time.monotonic()
     metrics_file = (args.output / "metrics.jsonl").open("x") if primary else nullcontext()
     iterations = itertools.count(1) if args.iterations is None else range(1, args.iterations + 1)
     with metrics_file as metrics:
         for iteration in iterations:
-            obs, batch, reward, return_sum, length_sum, count = collect(
+            obs, batch, reward, return_sum, length_sum, count, successes = collect(
                 env, model, obs, transform, arm_dim, args.rollout_steps,
-                episode_returns, episode_lengths, act_steps, ticks_per_target,
+                episode_returns, episode_lengths, act_steps, ticks_per_target, episode_goals, tick_gamma,
             )
             cond, chains, old_logprobs, values, advantage, executed = batch
             transitions = len(values)
@@ -374,12 +419,12 @@ def train(env, args):
                         print(f"Verified identical actor and critic on {args.world_size} ranks", flush=True)
             # Release rollout storage before collecting the next batch.
             del batch, cond, chains, old_logprobs
-            stats = torch.stack((reward.double(), return_sum, length_sum, count))
+            stats = torch.stack((reward.double(), return_sum, length_sum, count, successes))
             if distributed:
                 dist.reduce(stats, dst=0)
             elapsed = time.monotonic() - started
             if primary:
-                reward_total, returns_total, lengths_total, episodes = stats.tolist()
+                reward_total, returns_total, lengths_total, episodes, goals = stats.tolist()
                 row = {
                     "iteration": iteration,
                     "policy_decisions": iteration * args.num_envs * args.world_size * args.rollout_steps,
@@ -391,6 +436,9 @@ def train(env, args):
                     "episode_return_sum": returns_total,
                     "episode_length_sum": int(lengths_total),
                 }
+                if args.task == "dextreme" and not args.mock:
+                    row["completed_goals"] = int(goals)
+                    row["goals_per_episode"] = goals / episodes if episodes else None
                 metrics.write(json.dumps(row, allow_nan=False) + "\n")
                 metrics.flush()
                 print(f"iteration={iteration} mean_step_reward={row['mean_step_reward']:.5f}", flush=True)

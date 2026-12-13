@@ -9,7 +9,6 @@ import torch
 
 # DPPO Robomimic Transport presets, in target samples.
 PREDICTION_HORIZON = {"dppo_mlp": 8, "unet": 16}
-ACT_STEPS = 8
 
 
 HOST_JOINTS = tuple(
@@ -27,14 +26,22 @@ def load_actor(args, task_dim):
     if config["architecture"] not in ("unet", "dppo_mlp") or config["action_dim"] != 16:
         raise ValueError("Expected a 16-DoF EgoStand U-Net or MLP")
     horizon = PREDICTION_HORIZON[config["architecture"]]
-    if (config["history"], config["previous"], config["hz"]) != (4, 4, 10):
-        raise ValueError("Expected a 10 Hz EgoStand checkpoint with four frames of history")
+    if config["history"] != 4 or config["previous"] not in (0, 4) or config["hz"] not in (6, 10):
+        raise ValueError("Expected 6 or 10 Hz, four poses and zero or four previous commands")
     if config["horizon"] not in (8, horizon):
         raise ValueError("Unexpected EgoStand pretraining horizon")
     # The temporal U-Net weights are independent of sequence length. The
     # MLP input and output dimensions are fixed by the checkpoint.
+    act_steps = getattr(args, "act_steps", 1)
+    ticks = getattr(args, "ticks_per_target", 1)
+    stride = 30 // config["hz"]
+    if not 1 <= act_steps <= horizon or ticks not in (1, stride):
+        raise ValueError(f"Expected 1..{horizon} executed targets and a hold of 1 or {stride} ticks")
+    if act_steps > 1 and ticks != stride:
+        raise ValueError("Multiple targets must preserve the pretrained target spacing")
     config = dict(config, pretrain_horizon=config["horizon"], horizon=horizon,
-                  act_steps=ACT_STEPS)
+                  act_steps=act_steps, ticks_per_target=ticks, history_stride=stride,
+                  replan_hz=30 / (act_steps * ticks))
     if tuple(saved["joint_names"]) != tuple(f"joint_{i}.0" for i in range(16)):
         raise ValueError("Unexpected ManipTrans Allegro joint order")
     dll = hashlib.sha256()
@@ -47,7 +54,7 @@ def load_actor(args, task_dim):
         raise ValueError("DPPO backbone sources differ from checkpoint training")
     if hashlib.sha256((args.bc_source / "policy.py").read_bytes()).hexdigest() != config["training_source_sha256"]["policy.py"]:
         raise ValueError("EgoStand actor definition differs from checkpoint training")
-    actor = PoseDenoiser(config["architecture"], 4, 4, horizon, 16, task_dim=task_dim)
+    actor = PoseDenoiser(config["architecture"], 4, config["previous"], horizon, 16, task_dim=task_dim)
     weights = {k[len("network."):]: v for k, v in saved["ema"].items() if k.startswith("network.")}
     result = actor.load_state_dict(weights, strict=False)
     allowed = {"task_encoder.0.weight", "task_encoder.0.bias", "task_encoder.2.weight", "task_encoder.2.bias"}
@@ -59,10 +66,11 @@ def load_actor(args, task_dim):
 class JointHistoryEnv:
     """Expose normalized checkpoint-order history and translate absolute commands."""
 
-    def __init__(self, env, limits, args):
+    def __init__(self, env, limits, args, config):
         self.env = env
         self.history = 4
-        self.stride = 3
+        self.stride = 30 // config["hz"]
+        self.previous = config["previous"]
         self.device = args.device
         bc_limits = torch.as_tensor(limits, device=self.device)
         self.bc_lower, self.bc_upper = bc_limits.unbind(1)
@@ -95,15 +103,15 @@ class JointHistoryEnv:
     def observe(self, obs):
         return {
             **obs,
-            "bc_state": self.poses[:, 3::self.stride],
-            "bc_previous": self.commands[:, ::self.stride],
+            "bc_state": self.poses[:, self.stride::self.stride],
+            "bc_previous": self.commands[:, ::self.stride] if self.previous else None,
             "bc_previous_mask": (self.age >= 4 * self.stride)[:, None],
         }
 
     def initialize(self, obs):
         pose = self.to_bc(obs["policy"][:, :16])
-        self.poses = pose[:, None].expand(-1, 13, -1).clone()
-        self.commands = pose[:, None].expand(-1, 12, -1).clone()
+        self.poses = pose[:, None].expand(-1, self.history * self.stride + 1, -1).clone()
+        self.commands = pose[:, None].expand(-1, self.history * self.stride, -1).clone()
         self.done = torch.zeros(len(pose), device=self.device, dtype=torch.bool)
         self.age = torch.zeros(len(pose), device=self.device, dtype=torch.long)
         return self.observe(obs)
