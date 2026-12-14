@@ -18,8 +18,10 @@
 
 ## Research logbooks
 
-- [Agent logbook](docs/agent_logbook.md) records repository work and development milestones.
-- [Experiment logbook](docs/experiment_logbook.md) records studies logged at the user's request.
+EigenDExplore maintains the shared research documentation for this fork.
+
+- [Agent logbook](https://github.com/maxrudolph1/eigendexplore/blob/main/docs/agent_logbook.md) records repository work and development milestones.
+- [Experiment logbook](https://github.com/maxrudolph1/eigendexplore/blob/main/docs/experiment_logbook.md) records studies logged at the user's request.
 
 ## Installation 
 
@@ -144,7 +146,7 @@ See [here](cfg/finetuning.md) for details of the experiments in the paper.
 
 ## Dexterous policy pilots
 
-The [dexterous DPPO pilot](docs/dexterous-dppo.md) uses the pinned DeXtreme and SimToolReal simulators and supports joint or human Eigen hand coordinates.
+The [dexterous DPPO pilot](https://github.com/maxrudolph1/eigendexplore/blob/main/docs/dexterous-dppo.md) uses the pinned DeXtreme and SimToolReal simulators and supports joint or human Eigen hand coordinates.
 
 ## Usage - Evaluation
 Pre-trained or fine-tuned policies can be evaluated without running the fine-tuning script now. Some example configs are provided under `cfg/{gym/robomimic/furniture}/eval}` including ones below. Set `base_policy_path` to override the default checkpoint, and `ft_denoising_steps` needs to match fine-tuning config (otherwise assumes `ft_denoising_steps=0`, which means evaluating the pre-trained policy).
