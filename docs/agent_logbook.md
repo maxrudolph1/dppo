@@ -8,6 +8,8 @@ Local artifact references use `$DEX_RUNS` for the dexterous run directory and `$
 
 ## Table of contents
 
+- [A030 — Test clean prediction and masked joint likelihoods on DeXtreme](#a030)
+- [A029 — Make scratch prediction length and optimizer batch size independent](#a029)
 - [A028 — Record scratch DPPO validation and sweep design](#a028)
 - [A027 — Train chunked DeXtreme denoisers directly from task observations](#a027)
 - [A026 — Separate prediction length from DeXtreme execution time](#a026)
@@ -36,6 +38,24 @@ Local artifact references use `$DEX_RUNS` for the dexterous run directory and `$
 - [A003 — Add a standalone evaluation workflow](#a003)
 - [A002 — Simplify pre-training data and support observation history](#a002)
 - [A001 — Release the initial DPPO implementation](#a001)
+
+<a id="a030"></a>
+
+## A030 — 2026-12-13 19:08:13 -0600 — Test clean prediction and masked joint likelihoods on DeXtreme
+
+Private scratch MLP trials following [A029](#a029) restored observation-dependent commands while leaving a large gap in reorientation success. See [E002](experiment_logbook.md#e002) for the completed comparison.
+
+Compared noise, direct and velocity predictions with hard and smooth limiting. The final comparison used four denoising steps, direct prediction, normalized actor observations, a noise floor of 1, simulator clipping and a joint likelihood ratio over executed targets. The private diagnostic `PYTHONPATH=chunks/source/research/dppo python verify-chunks.py` matched rollout likelihoods and checked that changing a cancelled target density left the ratio unchanged. The two-action run used eight decisions and a minibatch of 512 per rank versus 16 and 1,024 for one action. Both used 64 updates per 49,152 simulator steps.
+
+At 98,304,000 steps, predicting two and executing one scored four successes in 5,120 fresh episodes. Executing both scored two and 72.5% of command variance was associated with tick parity. A single training seed limits inference. See the parent EigenDExplore agent entry A034 and its companion report for replay tests and run links. No changes were promoted to the queued trainer.
+
+<a id="a029"></a>
+
+## A029 — 2026-12-13 12:08:11 -0600 — Make scratch prediction length and optimizer batch size independent
+
+Extended [A028](#a028) with separate prediction and execution settings, rollout diagnostics and distributed checks.
+
+The locally modified [scratch trainer](dexterous-dppo.md#train-chunked-dextreme-policies-from-scratch) rejects execution beyond prediction length and U-Net lengths incompatible with its downsampling. Tested a one-target MLP and four-target U-Net at one executed target per 30 Hz tick. Each completed 98,304 transitions across three A100s in two rollouts, with 640 optimizer steps and zero skipped targets. Approximate KL was much smaller for MLP than U-Net. Two rollouts do not establish which policy learns better. A synthetic test verified that canceled targets receive zero direct likelihood gradient.
 
 <a id="a028"></a>
 
