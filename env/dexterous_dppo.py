@@ -316,7 +316,7 @@ def train(env, args):
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
         arch = args.scratch_architecture
-        horizon = 16 if arch == "unet" else 8
+        horizon = args.prediction_horizon
         act_steps = args.act_steps
         tick_gamma = 0.998
         actor = scratch_actor(arch, obs["policy"].shape[-1], horizon)
@@ -385,7 +385,11 @@ def train(env, args):
             denoising_steps = model.ft_denoising_steps
             order = torch.randperm(transitions * denoising_steps, device=args.device)
             returns = advantage + values
-            for minibatch, indices in enumerate(order.tensor_split(math.ceil(len(order) / 1024))):
+            updates = math.ceil(len(order) / args.minibatch_size)
+            if len(order) // updates < 2:
+                raise ValueError("Increase minibatch size to avoid singleton advantage normalization")
+            clip_sum = kl_sum = 0.0
+            for minibatch, indices in enumerate(order.tensor_split(updates)):
                 row, step = indices // denoising_steps, indices % denoising_steps
                 inputs = {key: value[row] for key, value in cond.items()}
                 previous, following = chains[row, step], chains[row, step + 1]
@@ -396,11 +400,13 @@ def train(env, args):
                             inputs, previous, following, step
                         )
                         torch.testing.assert_close(recomputed[:, :act_steps], old, atol=1e-3, rtol=1e-3)
-                pg, _, value_loss, *_ = model.loss(
+                pg, _, value_loss, clipfrac, kl, *_ = model.loss(
                     inputs, previous, following, step, returns[row], values[row],
                     advantage[row], old, reward_horizon=act_steps,
                     executed_steps=executed[row] if act_steps > 1 else None,
                 )
+                clip_sum += len(indices) * clipfrac
+                kl_sum += len(indices) * kl
                 loss = pg + 0.5 * value_loss
                 if not torch.isfinite(loss):
                     raise RuntimeError("Nonfinite DPPO loss")
@@ -420,10 +426,15 @@ def train(env, args):
             # Release rollout storage before collecting the next batch.
             del batch, cond, chains, old_logprobs
             stats = torch.stack((reward.double(), return_sum, length_sum, count, successes))
+            # Equal-sized rollouts per rank. Count targets skipped after a terminal signal.
+            diagnostics = stats.new_tensor([clip_sum / len(order), kl_sum / len(order)])
+            diagnostics = torch.cat((diagnostics, (1 - executed.double().mean() / act_steps).view(1)))
             if distributed:
                 dist.reduce(stats, dst=0)
+                dist.reduce(diagnostics, dst=0)
             elapsed = time.monotonic() - started
             if primary:
+                clip_rate, approx_kl, skipped = (diagnostics / args.world_size).tolist()
                 reward_total, returns_total, lengths_total, episodes, goals = stats.tolist()
                 row = {
                     "iteration": iteration,
@@ -431,6 +442,10 @@ def train(env, args):
                     "environment_steps": (iteration * args.num_envs * args.world_size
                                           * args.rollout_steps * act_steps * ticks_per_target),
                     "elapsed_seconds": elapsed,
+                    "info/optimizer_steps": iteration * updates,
+                    "info/clip_fraction": clip_rate,
+                    "info/approx_kl": approx_kl,
+                    "info/skipped_target_fraction": skipped,
                     "mean_step_reward": reward_total / args.world_size,
                     "episodes": int(episodes),
                     "episode_return_sum": returns_total,

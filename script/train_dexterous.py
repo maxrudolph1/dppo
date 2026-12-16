@@ -36,20 +36,30 @@ def main():
     parser.add_argument("--bc-source", type=Path, help="Directory containing the checkpoint policy.py")
     parser.add_argument("--ft-denoising-steps", type=int, help="Update only this many final BC denoising steps")
     parser.add_argument("--scratch-architecture", choices=("unet", "dppo_mlp"))
+    parser.add_argument("--minibatch-size", type=int, default=1024, help="Maximum denoising transitions per rank per optimizer step")
+    parser.add_argument("--prediction-horizon", type=int, help="30 Hz targets predicted by a scratch policy")
     parser.add_argument("--act-steps", type=int, default=1, help="Targets executed before replanning")
     parser.add_argument("--ticks-per-target", type=int, default=1, help="Simulator control ticks per target")
     parser.add_argument("--bc-steps", type=int, default=1000)
     args = parser.parse_args()
     if args.rollout_steps is None:
         args.rollout_steps = 16
+    if args.minibatch_size < 2:
+        parser.error("Advantage normalization requires at least two rows per minibatch")
     if min(args.act_steps, args.ticks_per_target) < 1:
         parser.error("Execution horizon and target duration must be positive")
+    if args.prediction_horizon is not None and not args.scratch_architecture:
+        parser.error("--prediction-horizon requires --scratch-architecture")
     if args.scratch_architecture:
         if args.task != "dextreme" or args.basis != "joint" or any((
             args.bc_checkpoint, args.bc_source, args.demonstrations, args.actor_weights, args.prior,
         )):
             parser.error("Scratch training requires DeXtreme joint control without weights or demonstrations")
-        if args.ticks_per_target != 1 or args.act_steps > (16 if args.scratch_architecture == "unet" else 8):
+        if args.prediction_horizon is None:
+            args.prediction_horizon = 16 if args.scratch_architecture == "unet" else 8
+        if args.scratch_architecture == "unet" and args.prediction_horizon % 4:
+            parser.error("U-Net prediction horizon must be a multiple of four")
+        if args.ticks_per_target != 1 or args.act_steps > args.prediction_horizon:
             parser.error("Scratch actions use 30 Hz and must fit the prediction horizon")
     elif not args.bc_checkpoint and (args.act_steps, args.ticks_per_target) != (1, 1):
         parser.error("Multi-tick execution requires a BC checkpoint or scratch architecture")
